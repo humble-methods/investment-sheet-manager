@@ -187,3 +187,37 @@ def test_positions_carry_registration_and_drop_zero():
     assert len(positions) == 1
     assert positions[0].symbol == "X"
     assert positions[0].account_registration == "CMA-Edge"
+
+
+# ---------------------------------------------------------------------------
+# SplitEvent recording (Phase 23)
+# ---------------------------------------------------------------------------
+
+def test_build_lots_records_applied_split_events():
+    from portfolio.engine.fifo import SplitEvent
+    txns = [
+        make_tx("INIT_BUY", "VGT", 10, 1, price=671.03),
+        make_tx("SPLIT", "VGT", 70, 5, description="HOLDING 10.0000"),
+        make_tx("SPLIT", "VGT", -70, 6),
+        make_tx("SPLIT", "VGT", 70, 6),
+    ]
+    events = []
+    build_lots(txns, split_events=events)
+    # one event per applied split, at the FIRST leg's date, with the share ratio
+    assert events == [SplitEvent("11A-00003", "VGT", date(2024, 1, 5), 8.0)]
+
+
+def test_build_lots_split_events_not_recorded_when_no_open_lots():
+    txns = [make_tx("SPLIT", "GHOST", 70, 5)]  # no lots → split ignored
+    events = []
+    build_lots(txns, split_events=events)
+    assert events == []
+
+
+def test_build_lots_split_events_param_optional():
+    # default None keeps the long-standing signature working
+    txns = [
+        make_tx("INIT_BUY", "VGT", 10, 1),
+        make_tx("SPLIT", "VGT", 70, 5),
+    ]
+    assert qty(build_lots(txns), "11A-00003", "VGT") == pytest.approx(80.0)

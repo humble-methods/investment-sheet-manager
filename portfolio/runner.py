@@ -26,9 +26,11 @@ from portfolio.drive.archiver import (
 )
 from portfolio.engine.cash import freeze_bootstrap_cash, reconcile_cash, reconstruct_cash
 from portfolio.engine.holdings import (
+    collect_split_events,
     compute_holdings,
     filter_and_partition,
     positions_as_of,
+    present_basis_factor,
     verify_against_snapshot,
 )
 from portfolio.config import EXPECTED_MISSING_SYMBOLS
@@ -335,12 +337,20 @@ def run_update(credentials=None) -> None:
         perf_current_value[p.symbol] += p.quantity * (latest_close.get(p.symbol) or 0.0)
         perf_cost_basis[p.symbol] += p.total_cost_basis
     # Year-end share snapshots over the price-history window (+1 year back for opening
-    # values); positions_as_of replays the same filtered set as holdings.
+    # values); positions_as_of replays the same filtered set as holdings. Counts are
+    # converted to TODAY's split-adjusted basis (present_basis_factor) because the
+    # weekly closes they're valued against are retroactively split-adjusted — raw
+    # pre-split counts would understate boundary values by the split ratio (Phase 23).
+    split_events = collect_split_events(all_transactions, account_state)
     shares_by_yearend: dict[int, dict[str, float]] = {}
     for y in range(today.year - 6, today.year):
+        boundary = date(y, 12, 31)
         agg: dict[str, float] = defaultdict(float)
-        for p in positions_as_of(all_transactions, account_state, date(y, 12, 31)):
-            agg[p.symbol] += p.quantity
+        for p in positions_as_of(all_transactions, account_state, boundary):
+            factor = present_basis_factor(
+                split_events, p.account_number, p.symbol, boundary
+            )
+            agg[p.symbol] += p.quantity * factor
         shares_by_yearend[y] = dict(agg)
     perf_summaries, perf_yearly = build_performance(
         sorted(perf_cost_basis), dict(txns_by_symbol), dict(perf_current_value),

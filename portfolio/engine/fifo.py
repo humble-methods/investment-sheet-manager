@@ -2,6 +2,8 @@
 
 import logging
 from collections import defaultdict, deque
+from datetime import date
+from typing import NamedTuple
 
 from portfolio.models import Lot, Position, Transaction
 from portfolio.parsers.utils import parse_holding_base
@@ -29,8 +31,25 @@ def _sort_key(tx: Transaction) -> tuple:
     return (tx.trade_date, _TYPE_ORDER.get(tx.tx_type, 1))
 
 
+class SplitEvent(NamedTuple):
+    """One APPLIED split: recorded by build_lots when it scales a key's lots.
+
+    ``date`` is the first SPLIT leg's trade_date (where the scaling is applied);
+    ``ratio`` is the share multiplier (e.g. 8.0 for an 8-for-1). Used by
+    present_basis_factor (holdings.py) to express historical share counts in
+    today's split-adjusted basis — yfinance closes are retroactively adjusted,
+    so an as-of count valued against them must be too (Phase 23).
+    """
+
+    account_number: str
+    symbol: str
+    date: date
+    ratio: float
+
+
 def build_lots(
     transactions: list[Transaction],
+    split_events: list[SplitEvent] | None = None,
 ) -> dict[tuple[str, str], deque[Lot]]:
     """
     Replay BUY / INIT_BUY / SELL sorted by trade_date ascending into FIFO lots
@@ -41,6 +60,9 @@ def build_lots(
     in place (qty x ratio, unit_cost / ratio; acquisition date and total cost
     basis unchanged). All other types (DIVIDEND, INTEREST, CASH_*, ADR_FEE,
     TAX_WITHHOLDING, REINVEST, UNKNOWN) are ignored.
+
+    Pass a list as ``split_events`` to receive one SplitEvent per APPLIED split
+    (skipped no-open-lot splits are not recorded — nothing was scaled).
 
     Raises ValueError if a SELL exceeds the available lots (oversell).
     """
@@ -112,6 +134,10 @@ def build_lots(
             for lot in dq:
                 lot.quantity *= ratio
                 lot.unit_cost /= ratio
+            if split_events is not None:
+                split_events.append(
+                    SplitEvent(tx.account_number, tx.symbol, tx.trade_date, ratio)
+                )
 
     return lots_by_key
 

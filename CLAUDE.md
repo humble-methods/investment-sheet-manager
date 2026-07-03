@@ -600,6 +600,24 @@ Dropdowns + a frozen header/label are applied via the raw Sheets API (`sh.batch_
     `test_write_instructions_zh_before_en`, `test_apply_tab_order_sets_canonical_indices_and_hides`,
     `test_apply_tab_order_deletes_legacy_price_history_tab`.
 
+33. **As-of share counts and cached closes live in DIFFERENT split bases — never multiply them
+    raw (Phase 23)**: yfinance weekly closes are **retroactively split-adjusted** through today,
+    but `positions_as_of(d)` replays only txns ≤ d, so a boundary BEFORE a split returns
+    PRE-split counts (10 VGT, not 80) — year-boundary values understate by the split ratio
+    (live case: VGT 8:1 Apr 2026 made 2025 look like ≈ −87% instead of ~flat, and overstated
+    2026). Fix: `build_lots` records a `SplitEvent` (first-leg date + ratio) for every split it
+    APPLIES; `collect_split_events` gathers them from the **FULL** filtered history (an as-of
+    subset never sees future split rows at all); `present_basis_factor(events, acct, sym, as_of)`
+    = product of ratios dated AFTER `as_of`; the runner multiplies `shares_by_yearend` counts by
+    it. **Dollar flows (BUY/SELL amounts) are historical facts — never scale them.** Two
+    deliberate edges: (a) pre-cutoff split legs are dropped by `filter_and_partition` (the split
+    is already baked into the bootstrap lot counts → no event, no double-scaling); (b) #27's
+    netting merges same-symbol splits into ONE event at the first leg — fine unless same-symbol
+    splits straddle a year end (accepted coarseness). Guards:
+    `test_present_basis_factor_pre_split_boundary`, `test_build_lots_records_applied_split_events`,
+    `test_pre_cutoff_split_rows_record_no_event`,
+    `test_same_symbol_splits_merge_into_one_event_at_first_leg`.
+
 ---
 
 ## Dependencies

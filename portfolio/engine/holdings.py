@@ -2,7 +2,7 @@
 
 from datetime import date
 
-from portfolio.engine.fifo import build_lots, compute_positions
+from portfolio.engine.fifo import SplitEvent, build_lots, compute_positions
 from portfolio.models import Position, Transaction
 from portfolio.parsers.utils import parse_date
 
@@ -77,6 +77,50 @@ def positions_as_of(
     as_of_txns = [tx for tx in kept if tx.trade_date <= as_of]
     registrations = {tx.account_number: tx.account_registration for tx in as_of_txns}
     return compute_positions(build_lots(as_of_txns), registrations)
+
+
+def collect_split_events(
+    transactions: list[Transaction],
+    account_state: dict[str, dict],
+) -> list[SplitEvent]:
+    """Every split build_lots applies over the FULL filtered history.
+
+    Collected from the full set (not an as-of subset) because positions_as_of
+    for a date BEFORE a split never sees the split rows at all — yet its share
+    counts must still be convertible into today's split-adjusted basis.
+    """
+    kept, _ = filter_and_partition(transactions, account_state)
+    events: list[SplitEvent] = []
+    build_lots(kept, split_events=events)
+    return events
+
+
+def present_basis_factor(
+    split_events: list[SplitEvent],
+    account_number: str,
+    symbol: str,
+    as_of: date,
+) -> float:
+    """Multiplier converting a share count held at end-of-day ``as_of`` into
+    TODAY's split-adjusted basis: the product of ratios of this key's splits
+    dated AFTER ``as_of`` (1.0 when none).
+
+    Needed wherever an as-of count is valued with yfinance closes, which are
+    retroactively adjusted for splits through today (Phase 23): 10 pre-split
+    VGT shares at a 2025 year-end must be valued as 80 post-split shares x the
+    adjusted close, or the year's begin/end values understate by the ratio.
+    Actual dollar flows (BUY/SELL amounts) are historical facts — never scale
+    those.
+    """
+    factor = 1.0
+    for e in split_events:
+        if (
+            e.account_number == account_number
+            and e.symbol == symbol
+            and e.date > as_of
+        ):
+            factor *= e.ratio
+    return factor
 
 
 def verify_against_snapshot(
