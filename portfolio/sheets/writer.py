@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from portfolio.config import ACCOUNT_OWNERS
 from portfolio.metrics.pricing import anniversary, close_on_or_before
 from portfolio.models import CashBalance, Position, RunLogEntry, Transaction
+from portfolio.parsers.utils import parse_date
 
 if TYPE_CHECKING:
     from portfolio.market.yfinance_client import PriceHistory, StockFundamentals
@@ -283,6 +284,62 @@ def load_recorded_symbols(sh) -> list[str]:
         if sym and sym not in seen:
             seen.add(sym)
             out.append(sym)
+    return out
+
+
+def _cell_date(value: str) -> date:
+    """Parse a Transactions date cell. write_transactions stores ISO
+    (YYYY-MM-DD); fall back to Merrill M/D/YYYY for any legacy / hand-entered row."""
+    s = value.strip()
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return parse_date(s)
+
+
+def _cell_num(value: str) -> float | None:
+    """Parse a numeric Transactions cell: blank / '--' → None, else float
+    (comma-tolerant, in case Sheets re-formatted the cell on a manual edit)."""
+    s = value.strip()
+    if not s or s == "--":
+        return None
+    return float(s.replace(",", ""))
+
+
+def load_all_transactions(sh) -> list[Transaction]:
+    """Rehydrate every Transactions-tab row into a ``Transaction`` object.
+
+    Read POSITION-based against ``TRANSACTIONS_KEYS`` (Non-Obvious #22) so it is
+    immune to header relabels and round-trips exactly what ``write_transactions``
+    wrote: ISO dates → ``date``, fixed-decimal numbers → ``float``, blank → ``None``,
+    and every ``tx_type`` / amount sign preserved (INIT_BUY, SPLIT, CASH_TRANSFER_IN,
+    CONTRIBUTION_INFO, …).
+
+    This is the Phase 21 replay source of truth: holdings / cash / performance
+    compute from the FULL sheet (written-then-reloaded), not just this run's parsed
+    files, so bootstrap ``INIT_BUY`` lots never vanish on an activity-only run.
+    """
+    ws_names = {ws.title for ws in sh.worksheets()}
+    if TAB_TRANSACTIONS not in ws_names:
+        return []
+    ws = sh.worksheet(TAB_TRANSACTIONS)
+    out: list[Transaction] = []
+    for row in _read_tab_rows(ws, TRANSACTIONS_KEYS):
+        amount = _cell_num(row.get("amount", ""))
+        out.append(Transaction(
+            trade_date=_cell_date(row.get("trade_date", "")),
+            settlement_date=_cell_date(row.get("settlement_date", "")),
+            status=row.get("status", "").strip() or "Settled",
+            account_number=row.get("account_number", "").strip(),
+            account_registration=row.get("account_registration", "").strip(),
+            tx_type=row.get("tx_type", "").strip(),
+            description=row.get("description", "").strip(),
+            symbol=(row.get("symbol", "").strip() or None),
+            quantity=_cell_num(row.get("quantity", "")),
+            price=_cell_num(row.get("price", "")),
+            amount=amount if amount is not None else 0.0,
+            source_file=row.get("source_file", "").strip(),
+        ))
     return out
 
 

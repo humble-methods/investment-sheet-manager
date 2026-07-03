@@ -1201,10 +1201,15 @@ python3 -m pytest tests/test_activity_parser.py tests/test_cash.py -q
 
 ---
 
-## Phase 21 — Stateful Ongoing Operation (replay from the sheet, not the run) (PLANNED)
+## Phase 21 — Stateful Ongoing Operation (replay from the sheet, not the run) (BUILT)
 **Goal:** Make month-to-month operation match the documented model: **bootstrap an account once
 (Unrealized + Holdings), then each subsequent run needs only the new activity CSV(s)** (plus an optional
-current Holdings, used purely for verification/snapshot). **Status: not yet built.**
+current Holdings, used purely for verification/snapshot). **Status: built.** `load_all_transactions`
+rehydrates the full Transactions tab (position-based); the runner writes-then-reloads and computes
+holdings/cash/performance from the reloaded set; `freeze_bootstrap_cash` persists each account's init-date
+cash balance in `account_state` (set-once); `reconstruct_cash` starts from that frozen balance and a fed
+Holdings is snapshot-only. End-to-end Drift≈0 against a period-end Holdings stays **deferred** until a
+post-Jun Holdings CSV exists.
 
 ### The gap (why the current design forces "re-feed everything")
 `compute_holdings`, `reconstruct_cash`, and the performance functions replay `all_transactions` =
@@ -1412,7 +1417,7 @@ Phase 17 (ROE by calendar year, 10-yr capacity)   ← supersedes Phase 4 ROE fie
 Phase 18 (Ticker renames, TICKER_RENAMES)          ← fixes rename oversell in Phase 3 FIFO [built]
 Phase 19 (Stock splits/dividends, in-place lots)   ← extends Phase 2 parser + Phase 3 FIFO [built]
 Phase 20 (Cash transfers + cash-model validation)  ← extends Phase 2 parser + Phase 3 cash [built; snapshot reconcile deferred]
-Phase 21 (Stateful ongoing: replay from the sheet)  ← reworks Phase 5 read-back + Phase 6 account_state [planned]
+Phase 21 (Stateful ongoing: replay from the sheet)  ← reworks Phase 5 read-back + Phase 6 account_state [built]
 Phase 22 (Instructions + tab order/merge/hide)      ← usability/presentation layer on Phase 5 tabs [planned]
 Phase 8 (Hardening) is orthogonal — do it before or after 9–11.
 ```

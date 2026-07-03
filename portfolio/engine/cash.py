@@ -27,13 +27,53 @@ def cash_account_for(account_registration: str) -> str:
     return CASH_MMKT_SYMBOL if "Roth" in account_registration else CASH_SWEEP_CUSIP
 
 
+def freeze_bootstrap_cash(
+    account_state: dict[str, dict],
+    holdings_by_cob: list[tuple[str, dict[str, float]]],
+) -> list[str]:
+    """Freeze each account's init-date cash balance into ``account_state``, ONCE.
+
+    Phase 21: ``reconstruct_cash`` replays from a persisted starting balance rather
+    than a fed Holdings. That start is set here from the Holdings whose COB date
+    equals the account's ``init_date`` (the bootstrap-date snapshot). For each fed
+    Holdings as ``(COB date, {account: cash balance})``, record
+    ``account_state[acct]["bootstrap_cash"]`` only when the COB matches the account's
+    ``init_date`` AND nothing is frozen yet.
+
+    Set ONCE, never overwritten (mirrors the ``init_date`` rule) — a later current-
+    dated Holdings feeds the reconcile snapshot, not the frozen start. Accounts with
+    no equity bootstrap (no ``init_date`` entry) are skipped: cash follows equity
+    onboarding. Mutates ``account_state`` in place; returns the newly frozen accounts.
+    """
+    frozen: list[str] = []
+    for cob, cash in holdings_by_cob:
+        if not cob:
+            continue
+        for account, balance in cash.items():
+            state = account_state.get(account)
+            if state is None:
+                continue  # equity bootstrap (init_date) must land first
+            if state.get("bootstrap_cash") is None and cob == state.get("init_date"):
+                state["bootstrap_cash"] = balance
+                frozen.append(account)
+    return frozen
+
+
 def reconstruct_cash(
     transactions: list[Transaction],
-    bootstrap_cash: dict[str, float],
     account_state: dict[str, dict],
 ) -> dict[str, float]:
     """
-    Running cash per account = bootstrap balance + replayed post-cutoff deltas.
+    Running cash per account = frozen bootstrap balance + replayed post-cutoff deltas.
+
+    Phase 21: the starting balance is the account's **persisted** init-date cash
+    balance (``account_state[acct]["bootstrap_cash"]``), NOT a fed Holdings snapshot.
+    Freezing the start once decouples it from the reconcile target (a current-dated
+    Holdings feeds ``snapshot`` only), so replaying a period-end Holdings can no
+    longer re-add flow onto a balance that already contains it. Only accounts whose
+    cash was bootstrapped (``bootstrap_cash`` present) are reconstructed; an account
+    with equity lots but no frozen cash balance is skipped until a bootstrap-date
+    Holdings supplies it (never guessed — see the migration path in runner.py).
 
     DEFAULT (safe) model: drive cash ONLY from the cash-account rows themselves
     (symbol is None — the 990156937 sweep and IIAXX). Those rows already net the
@@ -60,14 +100,20 @@ def reconstruct_cash(
     (sum trade/dividend/fee amounts; treat sweep Deposit/Withdrawal as internal).
     """
     kept, _skipped = filter_and_partition(transactions, account_state)
-    balances = dict(bootstrap_cash)
+    balances = {
+        account: float(state["bootstrap_cash"])
+        for account, state in account_state.items()
+        if state.get("bootstrap_cash") is not None
+    }
 
     for tx in kept:
         if tx.symbol is not None:
             continue  # equity/dividend/fee row — already netted into the sweep
         if tx.tx_type in _CASH_EXCLUDED_TYPES:
             continue  # recorded-only row (e.g. Roth contribution double of IIAXX)
-        prior = balances.get(tx.account_number, 0.0)
+        if tx.account_number not in balances:
+            continue  # cash not bootstrapped for this account — skip until frozen
+        prior = balances[tx.account_number]
         if tx.tx_type in _CREDIT_CONVENTION_TYPES:
             balances[tx.account_number] = prior + tx.amount  # positive = inflow
         else:

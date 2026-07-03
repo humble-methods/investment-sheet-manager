@@ -24,7 +24,7 @@ from portfolio.drive.archiver import (
     save_price_history_cache,
     save_yfinance_cache,
 )
-from portfolio.engine.cash import reconcile_cash, reconstruct_cash
+from portfolio.engine.cash import freeze_bootstrap_cash, reconcile_cash, reconstruct_cash
 from portfolio.engine.holdings import (
     compute_holdings,
     filter_and_partition,
@@ -46,6 +46,7 @@ from portfolio.parsers.unrealized_parser import parse_unrealized_csv
 from portfolio.parsers.utils import detect_csv_type
 from portfolio.sheets.writer import (
     get_gspread_client,
+    load_all_transactions,
     load_existing_source_files,
     load_existing_transaction_keys,
     load_recorded_symbols,
@@ -158,22 +159,35 @@ def run_update(credentials=None) -> None:
             errors.append(msg)
             d["failed"] = True
 
-    # --- 6. Parse holdings → equity verification map + cash bootstrap + registrations ---
+    # --- 6. Parse holdings → equity verification + SNAPSHOT cash + registrations ---
+    # Phase 21: a fed Holdings is snapshot-only (reconcile target + equity verify);
+    # it no longer seeds the cash replay. The replay start balance is frozen once in
+    # account_state["bootstrap_cash"] from the Holdings dated at the account's init.
     equity_snapshot: dict[tuple[str, str], float] = {}
-    bootstrap_cash: dict[str, float] = {}
+    snapshot_cash: dict[str, float] = {}
     account_registrations: dict[str, str] = {}
+    holdings_by_cob: list[tuple[str, dict[str, float]]] = []  # (COB date, {acct: cash})
 
     for d in holdings_files:
         try:
             equity, cash, regs = parse_holdings_csv(d["path"])
             equity_snapshot.update(equity)
-            bootstrap_cash.update(cash)
+            snapshot_cash.update(cash)
             account_registrations.update(regs)
+            holdings_by_cob.append((_cob_date_from_holdings(d["path"]), cash))
         except Exception as exc:
             msg = f"Parse failed — {d['name']}: {exc}"
             logger.error(msg)
             errors.append(msg)
             d["failed"] = True
+
+    # Freeze each account's init-date cash balance in account_state, set ONCE and
+    # never overwritten. This is the persisted start for reconstruct_cash. Seeds only
+    # from the Holdings whose COB == the account's init_date — both onboarding
+    # (Unrealized + same-COB Holdings) and migrating an already-bootstrapped account
+    # when its bootstrap-date Holdings is re-fed.
+    for acc in freeze_bootstrap_cash(account_state, holdings_by_cob):
+        print(f"  Froze bootstrap cash for {acc}: {account_state[acc]['bootstrap_cash']}")
 
     # --- 7. Parse activity files (settled only); detect within-file collisions ---
     for d in activity_files:
@@ -216,6 +230,14 @@ def run_update(credentials=None) -> None:
     activity_rows_added = write_transactions(sh, activity_txns, existing_keys)
     print(f"Wrote {init_rows_added} INIT_BUY row(s) and {activity_rows_added} activity row(s)")
 
+    # --- 10b. Reload the FULL Transactions tab — the replay source of truth (Phase 21).
+    # Write-then-reload means holdings/cash/performance compute from the complete
+    # history in the sheet, not just this run's parsed files. So an activity-only run
+    # still sees every bootstrap INIT_BUY lot (no vanishing positions / latent oversell),
+    # and this-run rows aren't double-counted (they were just deduped into the sheet).
+    all_transactions = load_all_transactions(sh)
+    print(f"Reloaded {len(all_transactions)} transaction(s) from the sheet for replay")
+
     # --- 11. Compute holdings (replay full transaction set) ---
     positions, skipped_accounts = compute_holdings(all_transactions, account_state)
     if skipped_accounts:
@@ -238,11 +260,22 @@ def run_update(credentials=None) -> None:
     write_holdings(sh, positions)
 
     # --- 14. Reconstruct + reconcile cash ---
-    reconstructed = reconstruct_cash(all_transactions, bootstrap_cash, account_state)
-    snapshot_cash = bootstrap_cash if holdings_files else None
+    # Start balance is the frozen account_state["bootstrap_cash"]; a fed Holdings is
+    # the SNAPSHOT (reconcile target) only — decoupled so a period-end Holdings can't
+    # double-add this period's flow onto a balance that already contains it.
+    reconstructed = reconstruct_cash(all_transactions, account_state)
+    snapshot = snapshot_cash if holdings_files else None
     cash_balances = reconcile_cash(
-        reconstructed, snapshot_cash, date.today(), account_registrations
+        reconstructed, snapshot, date.today(), account_registrations
     )
+    # Flag bootstrapped-equity accounts whose cash isn't frozen yet (migration): no
+    # bootstrap-date Holdings seen, so cash reconciliation is deferred, never guessed.
+    cash_deferred = [
+        acc for acc, state in account_state.items()
+        if acc not in reconstructed and state.get("bootstrap_cash") is None
+    ]
+    for acc in cash_deferred:
+        notes.append(f"Cash not reconciled (no bootstrap balance frozen): {acc}")
     drifting = [b for b in cash_balances if b.drift is not None and abs(b.drift) > 0.01]
     cash_reconciliation = (
         "; ".join(f"{b.account_number} drift={b.drift:+.2f}" for b in drifting) or "OK"
@@ -372,6 +405,19 @@ def run_update(credentials=None) -> None:
 
 def _cob_date_from_unrealized(filepath: Path) -> str:
     """Return the COB Date from the first data row of an Unrealized CSV, or ''."""
+    with open(filepath, newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            return row.get("COB Date", "").strip()
+    return ""
+
+
+def _cob_date_from_holdings(filepath: Path) -> str:
+    """Return the COB Date from the first data row of a Holdings CSV, or ''.
+
+    Used to freeze an account's bootstrap cash from the Holdings dated at its
+    init_date (COB matches the init_date string — both are Merrill's M/D/YYYY).
+    """
     with open(filepath, newline="", encoding="utf-8-sig") as fh:
         reader = csv.DictReader(fh)
         for row in reader:
