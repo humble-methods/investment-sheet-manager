@@ -1282,11 +1282,12 @@ no consumer relied on the pre-write ordering.
 
 ---
 
-## Phase 22 — In-Sheet Instructions + Tab Presentation (ordering, merge, hide) (PLANNED)
+## Phase 22 — In-Sheet Instructions + Tab Presentation (ordering, merge, hide) (BUILT)
 **Goal:** Make the sheet self-explanatory and tidy for non-technical family users: a bilingual
 **Instructions** tab (driven by a **codebase source of truth** so it can't silently drift from the code),
 a **fixed, sensible tab order**, the **Stock Metrics + Price History** tabs merged into one, and the
-backing/debug tabs (**Performance By Year**, **Run Log**) **hidden**. **Status: not yet built.**
+backing/debug tabs (**Performance By Year**, **Run Log**) **hidden**. **Status: built** (ZH strings
+machine-drafted in Traditional Chinese for user review, per session decision — not empty placeholders).
 
 ### Decisions (locked with user)
 - **Canonical tab order, re-applied every run** (tabs currently land in creation order):
@@ -1418,7 +1419,7 @@ Phase 18 (Ticker renames, TICKER_RENAMES)          ← fixes rename oversell in 
 Phase 19 (Stock splits/dividends, in-place lots)   ← extends Phase 2 parser + Phase 3 FIFO [built]
 Phase 20 (Cash transfers + cash-model validation)  ← extends Phase 2 parser + Phase 3 cash [built; snapshot reconcile deferred]
 Phase 21 (Stateful ongoing: replay from the sheet)  ← reworks Phase 5 read-back + Phase 6 account_state [built]
-Phase 22 (Instructions + tab order/merge/hide)      ← usability/presentation layer on Phase 5 tabs [planned]
+Phase 22 (Instructions + tab order/merge/hide)      ← usability/presentation layer on Phase 5 tabs [built]
 Phase 8 (Hardening) is orthogonal — do it before or after 9–11.
 ```
 

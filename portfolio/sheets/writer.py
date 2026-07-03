@@ -22,16 +22,39 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive",
 ]
 
+TAB_INSTRUCTIONS = "Instructions"
 TAB_TRANSACTIONS = "Transactions"
 TAB_HOLDINGS = "Holdings"
 TAB_CASH = "Cash"
 TAB_STOCK_METRICS = "Stock Metrics"
 TAB_RUN_LOG = "Run Log"
 TAB_WATCHLIST = "Watchlist"
-TAB_PRICE_HISTORY = "Price History"
 TAB_PERFORMANCE = "Performance"
 TAB_PERFORMANCE_BY_YEAR = "Performance By Year"
 TAB_PERFORMANCE_COMPARE = "Performance Compare"
+
+# Canonical presentation order, re-applied every run by apply_tab_order (tabs
+# otherwise land in creation order). Single source of truth for BOTH the tab
+# order and the Instructions drift guard (WRITTEN_TABS below).
+CANONICAL_TAB_ORDER = [
+    TAB_INSTRUCTIONS,
+    TAB_TRANSACTIONS,
+    TAB_HOLDINGS,
+    TAB_PERFORMANCE,
+    TAB_STOCK_METRICS,
+    TAB_PERFORMANCE_COMPARE,
+    TAB_WATCHLIST,
+    TAB_CASH,
+    TAB_PERFORMANCE_BY_YEAR,  # hidden: backing data for Performance Compare
+    TAB_RUN_LOG,              # hidden: debug only — still written every run
+]
+HIDDEN_TABS = frozenset({TAB_PERFORMANCE_BY_YEAR, TAB_RUN_LOG})
+# Drift guard target: every tab the engine writes/owns. test_tab_guide asserts
+# TAB_GUIDE documents exactly this set.
+WRITTEN_TABS = frozenset(CANONICAL_TAB_ORDER)
+# Tabs removed by later phases: deleted once on sight by apply_tab_order.
+# "Price History" merged into Stock Metrics in Phase 22.
+_LEGACY_TABS = ("Price History",)
 
 # Displayed header labels are Title Case (human-readable) and decoupled from the
 # internal field keys used for dedup read-back. Only the Transactions tab is ever
@@ -59,18 +82,23 @@ CASH_HEADERS = [
     "Reconstructed", "Snapshot", "Drift", "As Of Date",
 ]
 # A=Symbol B=P/E Ratio C=Dividend Yield D=ROE (Current) E..N=ROE (1Y..10Y Ago)
-# O=Net Income P=Book Value Q=Current Price R=As Of Date
+# O=Net Income P=Book Value Q=Current Price R=Today S..W=1Y..5Y Ago X=As Of Date
 # The sheet is provisioned for 10 ROE years; yfinance yields ~4 per fetch, so the
 # later columns fill in over time as the cache accumulates (see yfinance_client).
 # Columns are RELATIVE ("N Y Ago"): at write time each ticker's calendar-year ROE
 # (cache key) is placed under column k where year == run_year - k.
-# 5-year weekly closes live on the separate Price History tab (fetched by Python).
+# Anniversary price columns (Phase 22, merged from the removed Price History tab):
+# static values — the latest weekly close on/before each anniversary of run_date.
+# The full 5-yr weekly series stays in the Drive cache (feeds Performance math).
 ROE_YEARS_BACK = 10
 _ROE_YEAR_HEADERS = [f"ROE ({k}Y Ago)" for k in range(1, ROE_YEARS_BACK + 1)]
+ANNIVERSARY_HEADERS = ["Today", "1Y Ago", "2Y Ago", "3Y Ago", "4Y Ago", "5Y Ago"]
 STOCK_METRICS_HEADERS = [
     "Symbol", "P/E Ratio", "Dividend Yield", "ROE (Current)",
     *_ROE_YEAR_HEADERS,
-    "Net Income", "Book Value", "Current Price", "As Of Date",
+    "Net Income", "Book Value", "Current Price",
+    *ANNIVERSARY_HEADERS,
+    "As Of Date",
 ]
 RUN_LOG_HEADERS = [
     "Run Timestamp", "Files Processed", "Init Rows Added", "Transactions Added",
@@ -79,11 +107,6 @@ RUN_LOG_HEADERS = [
 ]
 # Human-maintained intake tab: one ticker per row under "Symbol".
 WATCHLIST_HEADERS = ["Symbol"]
-# Price History: one row per symbol; columns are anniversary snapshots back from
-# today (the latest weekly close on/before each anniversary date).
-PRICE_HISTORY_HEADERS = [
-    "Symbol", "Today", "1Y Ago", "2Y Ago", "3Y Ago", "4Y Ago", "5Y Ago",
-]
 # Performance: one row per symbol + a PORTFOLIO row. Returns are fractions (0..1).
 PERFORMANCE_HEADERS = [
     "Symbol", "First Held", "Current Value", "Cost Basis",
@@ -470,69 +493,54 @@ def write_cash(sh: gspread.Spreadsheet, balances: list[CashBalance]) -> None:
 def write_stock_metrics(
     sh: gspread.Spreadsheet,
     fundamentals: dict[str, StockFundamentals],
+    histories: dict[str, PriceHistory],
     run_date: date,
 ) -> None:
-    """Overwrite Stock Metrics tab with yfinance fundamentals + GOOGLEFINANCE formulas."""
+    """Overwrite Stock Metrics: yfinance fundamentals + GOOGLEFINANCE current price
+    + anniversary closing prices (Today, 1Y…5Y Ago), one row per symbol.
+
+    Phase 22 merged the former Price History tab in here: each anniversary value is
+    the latest weekly close on/before that anniversary of ``run_date`` (so up to ~a
+    week stale; blank where the series doesn't reach back that far). The full 5-yr
+    weekly series stays in the Drive cache and still feeds the Performance math.
+    Symbols = union of both dicts, so a ticker missing from one source still rows.
+    """
     ws = _ensure_tab(sh, TAB_STOCK_METRICS, STOCK_METRICS_HEADERS)
     ws.clear()
     ws.append_row(STOCK_METRICS_HEADERS, value_input_option="USER_ENTERED")
 
+    anchors = [anniversary(run_date, k) for k in range(len(ANNIVERSARY_HEADERS))]
     rows = []
-    for i, (symbol, f) in enumerate(sorted(fundamentals.items())):
+    for i, symbol in enumerate(sorted(set(fundamentals) | set(histories))):
+        f = fundamentals.get(symbol)
+        h = histories.get(symbol)
         row_num = i + 2
         sym_ref = f"A{row_num}"
         # Project the calendar-year-keyed ROE cache onto relative columns:
         # "N Y Ago" == fiscal year (run_year - N). Blank where no data yet.
         roe_cols = []
         for k in range(1, ROE_YEARS_BACK + 1):
-            value = f.roe_by_year.get(str(run_date.year - k))
+            value = f.roe_by_year.get(str(run_date.year - k)) if f else None
             roe_cols.append("" if value is None else value)
+        anniv_cols = []
+        for a in anchors:
+            c = close_on_or_before(h, a) if h else None
+            anniv_cols.append("" if c is None else round(c, 4))
         rows.append([
-            symbol,                                                # A
-            "" if f.pe_ratio is None else f.pe_ratio,             # B
-            "" if f.dividend_yield is None else f.dividend_yield,  # C
-            "" if f.roe_current is None else f.roe_current,        # D
-            *roe_cols,                                             # E..N (1Y..10Y Ago)
-            "" if f.net_income is None else f.net_income,          # O
-            "" if f.book_value is None else f.book_value,          # P
-            f'=IFERROR(GOOGLEFINANCE({sym_ref},"price"),"N/A")',   # Q current_price
-            run_date.isoformat(),                                  # R as_of_date
+            symbol,                                                          # A
+            "" if f is None or f.pe_ratio is None else f.pe_ratio,           # B
+            "" if f is None or f.dividend_yield is None else f.dividend_yield,  # C
+            "" if f is None or f.roe_current is None else f.roe_current,     # D
+            *roe_cols,                                                       # E..N (1Y..10Y Ago)
+            "" if f is None or f.net_income is None else f.net_income,       # O
+            "" if f is None or f.book_value is None else f.book_value,       # P
+            f'=IFERROR(GOOGLEFINANCE({sym_ref},"price"),"N/A")',             # Q current_price
+            *anniv_cols,                                                     # R..W (Today..5Y Ago)
+            run_date.isoformat(),                                            # X as_of_date
         ])
 
     if rows:
         ws.append_rows(rows, value_input_option="USER_ENTERED")
-
-
-def write_price_history(
-    sh: gspread.Spreadsheet,
-    histories: dict[str, PriceHistory],
-    today: date | None = None,
-) -> None:
-    """Overwrite the Price History tab: one row per symbol, columns are anniversary
-    snapshots back from ``today`` (Today, 1Y Ago … 5Y Ago).
-
-    Each value is the latest weekly close on/before that anniversary date, so it may be
-    up to ~a week stale. The fuller weekly series stays in the Drive cache (and feeds
-    the Performance year-boundary math); this tab is the slimmed human-readable view.
-    Symbols are rows, sorted alphabetically (matching Stock Metrics).
-    """
-    today = today or date.today()
-    ws = _ensure_tab(sh, TAB_PRICE_HISTORY, PRICE_HISTORY_HEADERS)
-    ws.clear()
-    ws.append_row(PRICE_HISTORY_HEADERS, value_input_option="USER_ENTERED")
-
-    anchors = [anniversary(today, k) for k in range(len(PRICE_HISTORY_HEADERS) - 1)]
-    rows = []
-    for sym in sorted(histories):
-        h = histories[sym]
-        row = [sym]
-        for a in anchors:
-            c = close_on_or_before(h, a)
-            row.append("" if c is None else round(c, 4))
-        rows.append(row)
-
-    if rows:
-        ws.append_rows(rows, value_input_option="RAW")
 
 
 def write_performance(
@@ -743,3 +751,136 @@ def write_run_log(sh: gspread.Spreadsheet, entry: RunLogEntry) -> None:
         ],
         value_input_option="RAW",
     )
+
+
+_INSTRUCTIONS_DIVIDER = "════════════════  English  ════════════════"
+
+_KIND_BADGES = {
+    "zh": {"output": "(自動產生,請勿編輯)", "input": "(可編輯)", "hidden": "(隱藏)"},
+    "en": {"output": "(auto-generated — do not edit)", "input": "(editable)", "hidden": "(hidden)"},
+}
+
+
+def _instructions_grid(guide) -> tuple[list[list[str]], list[int]]:
+    """Render the tab guide into single-column rows + the 0-based indices of the
+    rows to bold (title, intro headers, per-tab headers)."""
+    from portfolio.sheets.tab_guide import INTRO_EN, INTRO_ZH, TITLE
+
+    rows: list[list[str]] = []
+    bold: list[int] = []
+
+    def header(text: str) -> None:
+        bold.append(len(rows))
+        rows.append([text])
+
+    header(TITLE)
+    rows.append([""])
+    for lang, intro in (("zh", INTRO_ZH), ("en", INTRO_EN)):
+        if lang == "en":
+            rows.append([""])
+            header(_INSTRUCTIONS_DIVIDER)
+            rows.append([""])
+        intro_lines = intro.strip().splitlines()
+        header(intro_lines[0])  # first intro line is its section header
+        for line in intro_lines[1:]:
+            rows.append([line])
+        for doc in guide:
+            rows.append([""])  # spacer between tabs
+            header(f"{doc.tab} {_KIND_BADGES[lang][doc.kind]}")
+            body = doc.zh if lang == "zh" else doc.en
+            if body:  # empty zh placeholders allowed — render header only
+                rows.append([body])
+    return rows, bold
+
+
+def write_instructions(sh: gspread.Spreadsheet, guide=None) -> None:
+    """Clear-and-rewrite the Instructions tab from the codebase tab guide.
+
+    Deliberately the OPPOSITE of the set-up-once Watchlist / Performance Compare
+    tabs: this tab holds NO user state and MUST track the code, so it is fully
+    regenerated every run (never "protect" it into a stale no-op). ZH block first,
+    then a divider, then EN — values only, plus bold headers + column width via
+    the raw Sheets API.
+    """
+    if guide is None:
+        from portfolio.sheets.tab_guide import TAB_GUIDE
+        guide = TAB_GUIDE
+
+    rows, bold = _instructions_grid(guide)
+    ws = _ensure_tab(sh, TAB_INSTRUCTIONS, [rows[0][0]])
+    ws.clear()
+    ws.update(values=rows, range_name="A1", value_input_option="RAW")
+
+    requests = [
+        {
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": ws.id, "dimension": "COLUMNS",
+                    "startIndex": 0, "endIndex": 1,
+                },
+                "properties": {"pixelSize": 760},
+                "fields": "pixelSize",
+            }
+        },
+        {
+            "repeatCell": {
+                "range": {
+                    "sheetId": ws.id,
+                    "startRowIndex": 0, "endRowIndex": len(rows),
+                    "startColumnIndex": 0, "endColumnIndex": 1,
+                },
+                "cell": {"userEnteredFormat": {
+                    "wrapStrategy": "WRAP",
+                    "textFormat": {"bold": False},
+                }},
+                "fields": "userEnteredFormat.wrapStrategy,userEnteredFormat.textFormat.bold",
+            }
+        },
+    ]
+    for r in bold:
+        requests.append({
+            "repeatCell": {
+                "range": {
+                    "sheetId": ws.id,
+                    "startRowIndex": r, "endRowIndex": r + 1,
+                    "startColumnIndex": 0, "endColumnIndex": 1,
+                },
+                "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+                "fields": "userEnteredFormat.textFormat.bold",
+            }
+        })
+    sh.batch_update({"requests": requests})
+
+
+def apply_tab_order(sh: gspread.Spreadsheet) -> None:
+    """One pass after all writes: canonical tab order + hidden flags, and delete
+    legacy tabs superseded by later phases (e.g. Price History → Stock Metrics).
+
+    Idempotent — safe when tabs are already ordered/hidden; optional tabs absent
+    this run are skipped (indices stay contiguous). Only canonical tabs are
+    touched; any user-added tabs drift to the right, untouched. Hiding never
+    stops the hidden tabs being WRITTEN (Compare backing data + debug lifeline).
+    """
+    by_title = {ws.title: ws for ws in sh.worksheets()}
+    requests: list[dict] = []
+    for legacy in _LEGACY_TABS:
+        if legacy in by_title:
+            requests.append({"deleteSheet": {"sheetId": by_title[legacy].id}})
+    idx = 0
+    for name in CANONICAL_TAB_ORDER:
+        ws = by_title.get(name)
+        if ws is None:
+            continue
+        requests.append({
+            "updateSheetProperties": {
+                "properties": {
+                    "sheetId": ws.id,
+                    "index": idx,
+                    "hidden": name in HIDDEN_TABS,
+                },
+                "fields": "index,hidden",
+            }
+        })
+        idx += 1
+    if requests:
+        sh.batch_update({"requests": requests})

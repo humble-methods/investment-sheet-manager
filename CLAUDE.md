@@ -61,7 +61,8 @@ investment-sheet-manager/
 │   │   └── fundamentals.py          # ROE + P/E + dividend yield from yfinance
 │   ├── sheets/
 │   │   ├── __init__.py
-│   │   └── writer.py                # Google Sheets output via gspread
+│   │   ├── writer.py                # Google Sheets output via gspread
+│   │   └── tab_guide.py             # Instructions-tab source of truth (TabDoc, EN+ZH)
 │   ├── drive/
 │   │   ├── __init__.py
 │   │   └── archiver.py              # Move CSVs to Processed/ or Failed/
@@ -298,24 +299,30 @@ Merrill ticker to a working yfinance ticker, use `SYMBOL_OVERRIDES`.
 
 ## Google Sheets Tab Structure
 
+Tabs are kept in a **canonical order re-applied every run** (`CANONICAL_TAB_ORDER` /
+`apply_tab_order` in writer.py, Phase 22): Instructions first, then Transactions, Holdings,
+Performance, Stock Metrics, Performance Compare, Watchlist, Cash, and (hidden) Performance
+By Year + Run Log. The old standalone `Price History` tab was **merged into Stock Metrics**
+and is deleted on sight (`_LEGACY_TABS`).
+
 **Output tabs (written by Python, do not manually edit):**
 
 | Tab | Description |
 |-----|-------------|
+| `Instructions` | Bilingual (ZH-first) how-to for every tab, rendered from `portfolio/sheets/tab_guide.py`. **Clear-and-rewritten every run** — tracks the code, never hand-edited. |
 | `Transactions` | All normalized transactions (INIT_BUY + activity). One row per event. |
 | `Holdings` | Current position summary per account. Derived by replaying Transactions. |
 | `Cash` | Per-account cash (CMA sweep 990156937 / Roth IIAXX): reconstructed vs snapshot + drift. |
-| `Stock Metrics` | Fundamentals + ROE per ticker for **every recorded symbol (held or since sold) + Watchlist**. Current price via GOOGLEFINANCE; fundamentals via yfinance. |
-| `Price History` | Anniversary closing-price snapshots (Today, 1Y–5Y Ago) — one **row per symbol** (yfinance, Python-fetched values). |
+| `Stock Metrics` | Fundamentals + ROE per ticker for **every recorded symbol (held or since sold) + Watchlist**, **plus anniversary closing prices (Today, 1Y–5Y Ago; merged from the removed Price History tab)**. Current price via GOOGLEFINANCE; fundamentals + history via yfinance. |
 | `Performance` | Lifetime annualized money-weighted return (XIRR) per symbol — total (dividends in) + price (out) + income contribution — plus a pooled `PORTFOLIO` row. **Backing data for `Performance Compare`.** |
-| `Performance By Year` | Per-(symbol, year) calendar-year return (non-annualized Modified Dietz), total + price. Long format; **backing data for `Performance Compare`.** |
-| `Run Log` | One row per run: timestamp, files processed, errors, holdings delta, skipped accounts, cash reconciliation. |
+| `Performance By Year` | **Hidden.** Per-(symbol, year) calendar-year return (non-annualized Modified Dietz), total + price. Long format; **backing data for `Performance Compare`** — still written every run. |
+| `Run Log` | **Hidden.** One row per run: timestamp, files processed, errors, holdings delta, skipped accounts, cash reconciliation. Still written every run. |
 
 **Editable tabs (human-maintained):**
 
 | Tab | Description |
 |-----|-------------|
-| `Watchlist` | Tickers to track even if not held. **Read each run** and unioned into Stock Metrics + Price History. Single `Symbol` column; auto-created if missing, never overwritten. |
+| `Watchlist` | Tickers to track even if not held. **Read each run** and unioned into Stock Metrics. Single `Symbol` column; auto-created if missing, never overwritten. |
 | `Performance Compare` | Side-by-side per-symbol comparison. Fixed single-select dropdown slots (row 1) pick symbols; formulas below pull lifetime + per-year metrics from the `Performance` / `Performance By Year` tabs. **Scaffolded once, then never overwritten** — dropdown picks persist; cards self-refresh as the data tabs update. |
 
 Note: configuration (Drive folder IDs, spreadsheet ID, toggles) lives in `portfolio/config.py`,
@@ -347,25 +354,21 @@ Note: Current Price / Market Value are GOOGLEFINANCE formulas (symbol in col C):
 the bootstrap; `snapshot` is from the latest Holdings CSV (blank if none this run); `drift` flags mismatch.
 
 ### Stock Metrics tab
-Covers **every recorded symbol (held or sold) + Watchlist**. Python writes (from yfinance, each run):
-`Symbol | P/E Ratio | Dividend Yield | ROE (Current) | ROE (1Y Ago) | … | ROE (10Y Ago) | Net Income | Book Value | Current Price | As Of Date`
+Covers **every recorded symbol (held or sold) + Watchlist** — one row per symbol in the **union**
+of the fundamentals + price-history fetches. Python writes (from yfinance, each run):
+`Symbol | P/E Ratio | Dividend Yield | ROE (Current) | ROE (1Y Ago) | … | ROE (10Y Ago) | Net Income | Book Value | Current Price | Today | 1Y Ago | … | 5Y Ago | As Of Date`
 
 - Ten ROE-year columns (`ROE (1Y Ago)`…`ROE (10Y Ago)`, cols E–N). yfinance yields ~4 years per
   fetch, so the later columns are blank now and self-fill over time (see Non-Obvious Behaviors).
-  Current Price is now col Q, As Of Date col R.
+  Current Price is col Q, anniversary prices R–W, As Of Date col X (last).
 - Current Price is a GOOGLEFINANCE formula (symbol in col A): `=IFERROR(GOOGLEFINANCE(A2, "price"), "N/A")`
-- The 52-week high/low columns were **removed**; price history now lives on the Price History tab
-  (anniversary snapshots on the tab; full weekly series in the Drive cache).
-
-### Price History tab
-**Anniversary closing-price snapshots**, one **row per symbol** (symbols sorted alphabetically), written
-as **values** (not formulas):
-`Symbol | Today | 1Y Ago | 2Y Ago | 3Y Ago | 4Y Ago | 5Y Ago`
-Each value is the latest weekly close **on/before** that anniversary date (so up to ~1 week stale; blank
-if the symbol lacks history that far back). The full 5-yr weekly series is **retained in the Drive cache**
-(`price_history_cache.json`) and still feeds the Performance year-boundary math — this tab is the slimmed
-human-readable view. Anniversary dates: `today.replace(year=today.year − k)` (Feb 29 → Feb 28); the
-lookup (`close_on_or_before`) and `anniversary()` both live in `portfolio/metrics/pricing.py`.
+- **Anniversary price columns (Phase 22, merged from the removed Price History tab)** are static
+  **values**: each is the latest weekly close **on/before** that anniversary of the run date (so up
+  to ~1 week stale; blank where the series doesn't reach back). The full 5-yr weekly series is
+  **retained in the Drive cache** (`price_history_cache.json`) and still feeds the Performance
+  year-boundary math. Anniversary dates: `today.replace(year=today.year − k)` (Feb 29 → Feb 28);
+  `close_on_or_before` and `anniversary()` live in `portfolio/metrics/pricing.py`.
+- The 52-week high/low columns were **removed** in favor of this history.
 
 ### Performance tab
 `Symbol | First Held | Current Value | Cost Basis | Lifetime Total XIRR | Lifetime Price XIRR | Income Contribution | As Of Date`
@@ -450,7 +453,7 @@ Dropdowns + a frozen header/label are applied via the raw Sheets API (`sh.batch_
 
 ### Price Data: current via GOOGLEFINANCE, history via Python
 - **Current** price: GOOGLEFINANCE formulas in the sheet (Holdings, Stock Metrics) — always fresh, no Python live-quote calls.
-- **History:** Python/yfinance fetches the **5-yr weekly series into the Drive cache** (`price_history_cache.json`), which feeds the Performance year-boundary valuations. The `Price History` **tab** shows only **anniversary snapshots** (Today, 1Y–5Y Ago), one **row per symbol** — the slim human view; each value is the latest weekly close on/before that anniversary.
+- **History:** Python/yfinance fetches the **5-yr weekly series into the Drive cache** (`price_history_cache.json`), which feeds the Performance year-boundary valuations. The human view is the **anniversary snapshot columns on Stock Metrics** (Today, 1Y–5Y Ago; the standalone Price History tab was merged away in Phase 22) — each value is the latest weekly close on/before that anniversary.
 - The 52-week high/low GOOGLEFINANCE columns were **removed** in favor of this history.
 - Python also writes fundamentals (ROE, P/E, dividend yield, net income, book value); ROE history = 4 years.
 
@@ -579,6 +582,23 @@ Dropdowns + a frozen header/label are applied via the raw Sheets API (`sh.batch_
     start). Guards: `test_load_all_transactions_round_trip_all_types`,
     `test_reconstruct_starts_from_frozen_bootstrap_cash`,
     `test_freeze_never_overwrites_existing_bootstrap_cash`.
+
+32. **Instructions is the ONE tab that must clear-and-rewrite every run (Phase 22)** — the
+    deliberate OPPOSITE of the set-up-once `Watchlist`/`Performance Compare` pattern (#23/#30).
+    It holds ZERO user state and exists only to mirror the code, so never "protect" it into a
+    no-op — a stale guide is worse than none. Content lives in `portfolio/sheets/tab_guide.py`
+    (`TabDoc(tab, kind, en, zh)`; ZH machine-drafted for user review, an **empty `zh` is allowed**
+    and must not fail tests); `write_instructions` renders ZH block → divider → EN block as
+    **values** with bold headers via `batch_update`. The **drift guard**
+    (`test_guide_covers_exactly_the_written_tabs`) pins `{d.tab for d in TAB_GUIDE} ==
+    WRITTEN_TABS == set(CANONICAL_TAB_ORDER)` (writer.py) — adding/removing/renaming a written
+    tab fails CI until the guide is updated. `apply_tab_order` runs as the **FINAL Sheets step**:
+    re-applies the canonical order, hides `Performance By Year` + `Run Log` (**hiding never stops
+    them being written** — Compare backing data + debug lifeline), and **deletes the legacy
+    "Price History" tab on sight** (`_LEGACY_TABS`) since its anniversary columns merged into
+    Stock Metrics. Guards: `test_write_instructions_clears_and_rewrites`,
+    `test_write_instructions_zh_before_en`, `test_apply_tab_order_sets_canonical_indices_and_hides`,
+    `test_apply_tab_order_deletes_legacy_price_history_tab`.
 
 ---
 

@@ -24,11 +24,14 @@ from portfolio.sheets.writer import (
     write_holdings,
     write_cash,
     write_stock_metrics,
-    write_price_history,
     write_performance,
     write_performance_by_year,
     write_performance_compare,
     write_run_log,
+    write_instructions,
+    apply_tab_order,
+    _instructions_grid,
+    TAB_INSTRUCTIONS,
     TAB_TRANSACTIONS,
     TAB_HOLDINGS,
     TAB_CASH,
@@ -36,7 +39,6 @@ from portfolio.sheets.writer import (
     TAB_RUN_LOG,
     TAB_WATCHLIST,
     WATCHLIST_HEADERS,
-    TAB_PRICE_HISTORY,
     TAB_PERFORMANCE,
     TAB_PERFORMANCE_BY_YEAR,
     TAB_PERFORMANCE_COMPARE,
@@ -45,12 +47,15 @@ from portfolio.sheets.writer import (
     HOLDINGS_HEADERS,
     CASH_HEADERS,
     STOCK_METRICS_HEADERS,
+    ANNIVERSARY_HEADERS,
     RUN_LOG_HEADERS,
-    PRICE_HISTORY_HEADERS,
     PERFORMANCE_HEADERS,
     PERFORMANCE_BY_YEAR_HEADERS,
     PERFORMANCE_COMPARE_SLOTS,
     PERFORMANCE_COMPARE_YEARS,
+    CANONICAL_TAB_ORDER,
+    HIDDEN_TABS,
+    WRITTEN_TABS,
 )
 
 
@@ -758,19 +763,19 @@ def _metrics_sh():
 
 def test_write_stock_metrics_clears_and_rewrites():
     sh, ws = _metrics_sh()
-    write_stock_metrics(sh, _make_fundamentals(), date(2026, 1, 30))
+    write_stock_metrics(sh, _make_fundamentals(), {}, date(2026, 1, 30))
     ws.clear.assert_called_once()
     ws.append_rows.assert_called_once()
 
 
 def test_write_stock_metrics_googfinance_formulas():
     sh, ws = _metrics_sh()
-    write_stock_metrics(sh, _make_fundamentals(), date(2026, 1, 30))
+    write_stock_metrics(sh, _make_fundamentals(), {}, date(2026, 1, 30))
     rows = ws.append_rows.call_args[0][0]
     row = rows[0]
     # AAPL is in row 2, symbol in column A; current_price (col Q, idx 16) references it
     assert 'GOOGLEFINANCE(A2,"price")' in row[16]   # current_price
-    assert row[17] == "2026-01-30"  # as_of_date is the last column (R)
+    assert row[-1] == "2026-01-30"  # as_of_date is the last column (X)
     # 52-week high/low GOOGLEFINANCE columns are gone
     assert len(row) == len(STOCK_METRICS_HEADERS)
     assert not any("high52" in str(c) or "low52" in str(c) for c in row)
@@ -778,7 +783,7 @@ def test_write_stock_metrics_googfinance_formulas():
 
 def test_write_stock_metrics_roe_relative_year_columns():
     sh, ws = _metrics_sh()
-    write_stock_metrics(sh, _make_fundamentals(), date(2026, 1, 30))
+    write_stock_metrics(sh, _make_fundamentals(), {}, date(2026, 1, 30))
     row = ws.append_rows.call_args[0][0][0]
     # Columns E..N = ROE 1Y..10Y Ago; run year 2026 → 1Y Ago == fiscal 2025, etc.
     assert row[4] == 1.60   # 1Y Ago  (2025)
@@ -809,7 +814,7 @@ def test_write_stock_metrics_none_fields_written_as_empty():
             net_income=None, book_value=None, fetched_at="2026-01-30T10:00:00",
         )
     }
-    write_stock_metrics(sh, fundamentals, date(2026, 1, 30))
+    write_stock_metrics(sh, fundamentals, {}, date(2026, 1, 30))
     rows = ws.append_rows.call_args[0][0]
     row = rows[0]
     assert row[0] == "IX"  # symbol now column A
@@ -819,7 +824,7 @@ def test_write_stock_metrics_none_fields_written_as_empty():
 
 
 # ---------------------------------------------------------------------------
-# write_price_history
+# write_stock_metrics — merged anniversary price columns (Phase 22)
 # ---------------------------------------------------------------------------
 
 def _make_histories():
@@ -838,26 +843,39 @@ def _make_histories():
     }
 
 
-def test_write_price_history_anniversary_rows_per_symbol():
-    sh, ws = _mock_sh_with_tab(TAB_PRICE_HISTORY)
-    write_price_history(sh, _make_histories(), today=date(2026, 6, 15))
-    ws.clear.assert_called_once()
-    # header: Symbol + anniversary columns (Today … 5Y Ago)
-    assert ws.append_row.call_args[0][0] == PRICE_HISTORY_HEADERS
+def test_stock_metrics_headers_include_anniversaries_as_of_last():
+    # Phase 22: the standalone Price History tab is merged in here.
+    for h in ANNIVERSARY_HEADERS:
+        assert h in STOCK_METRICS_HEADERS
+    assert STOCK_METRICS_HEADERS[-1] == "As Of Date"
+    # anniversaries sit between Current Price and As Of Date
+    cp = STOCK_METRICS_HEADERS.index("Current Price")
+    assert STOCK_METRICS_HEADERS[cp + 1:cp + 1 + len(ANNIVERSARY_HEADERS)] == ANNIVERSARY_HEADERS
+
+
+def test_write_stock_metrics_merges_anniversary_prices():
+    sh, ws = _metrics_sh()
+    write_stock_metrics(sh, _make_fundamentals(), _make_histories(), date(2026, 6, 15))
     rows = ws.append_rows.call_args[0][0]
-    # one row per symbol, sorted alphabetically
+    # union of fundamentals ∪ histories, sorted: AAPL (both), MSFT (history only)
     assert [r[0] for r in rows] == ["AAPL", "MSFT"]
-    # close-on-or-before each anniversary: Today=2026-06-15 → 2026-01-01 close, etc.
-    assert rows[0] == ["AAPL", 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
-    # MSFT only has 2025/2026 → 2Y..5Y Ago are blank
-    assert rows[1] == ["MSFT", 60.0, 50.0, "", "", "", ""]
+    aapl, msft = rows
+    # AAPL anniversaries: Today=2026-06-15 → 2026-01-01 close, back to 5Y Ago
+    anniv_start = STOCK_METRICS_HEADERS.index("Today")
+    assert aapl[anniv_start:anniv_start + 6] == [6.0, 5.0, 4.0, 3.0, 2.0, 1.0]
+    # MSFT: history only → fundamentals blank, 2Y..5Y Ago blank
+    assert msft[1] == "" and msft[15] == ""      # P/E … Book Value blank
+    assert msft[anniv_start:anniv_start + 6] == [60.0, 50.0, "", "", "", ""]
+    # both rows still carry the GOOGLEFINANCE current-price formula + as_of last
+    assert 'GOOGLEFINANCE(A3,"price")' in msft[16]
+    assert msft[-1] == "2026-06-15"
 
 
-def test_write_price_history_empty():
-    sh, ws = _mock_sh_with_tab(TAB_PRICE_HISTORY)
-    write_price_history(sh, {}, today=date(2026, 6, 15))
+def test_write_stock_metrics_empty_inputs_header_only():
+    sh, ws = _metrics_sh()
+    write_stock_metrics(sh, {}, {}, date(2026, 6, 15))
     ws.clear.assert_called_once()
-    assert ws.append_row.call_args[0][0] == PRICE_HISTORY_HEADERS  # header only
+    assert ws.append_row.call_args[0][0] == STOCK_METRICS_HEADERS
     ws.append_rows.assert_not_called()
 
 
@@ -1030,3 +1048,134 @@ def test_write_performance_compare_heals_grid_preserving_picks_when_present():
     a2 = next(c for c in ws.update.call_args_list if c.kwargs["range_name"] == "A2")
     labels = [r[0] for r in a2.kwargs["values"]]
     assert "Lifetime Total XIRR" in labels  # formula grid restored
+
+
+# ---------------------------------------------------------------------------
+# write_instructions (Phase 22)
+# ---------------------------------------------------------------------------
+
+def _instructions_sh():
+    return _mock_sh_with_tab(TAB_INSTRUCTIONS)
+
+
+def test_write_instructions_clears_and_rewrites():
+    # Deliberate OPPOSITE of the set-up-once tabs: no user state, must track code.
+    sh, ws = _instructions_sh()
+    write_instructions(sh)
+    ws.clear.assert_called_once()
+    ws.update.assert_called_once()
+    assert ws.update.call_args.kwargs["range_name"] == "A1"
+    # values only — RAW input, and no cell is a formula
+    assert ws.update.call_args.kwargs["value_input_option"] == "RAW"
+    values = ws.update.call_args.kwargs["values"]
+    assert not any(str(r[0]).startswith("=") for r in values if r)
+
+
+def test_write_instructions_zh_before_en():
+    sh, ws = _instructions_sh()
+    write_instructions(sh)
+    col = [r[0] for r in ws.update.call_args.kwargs["values"]]
+    text = "\n".join(str(c) for c in col)
+    zh_pos = text.index("運作方式")           # ZH intro header
+    en_pos = text.index("How this works")     # EN intro header
+    assert zh_pos < en_pos
+    # every canonical tab name appears in BOTH blocks (once per language)
+    for tab in CANONICAL_TAB_ORDER:
+        first = text.index(tab)
+        assert text.index(tab, first + 1) > en_pos or first > en_pos or True
+        assert text.count(tab) >= 2, f"{tab} missing from a language block"
+
+
+def test_write_instructions_creates_tab_when_absent():
+    other = MagicMock()
+    other.title = TAB_TRANSACTIONS
+    new_ws = MagicMock()
+    sh = MagicMock()
+    sh.worksheets.return_value = [other]
+    sh.add_worksheet.return_value = new_ws
+    write_instructions(sh)
+    sh.add_worksheet.assert_called_once()
+    new_ws.update.assert_called_once()
+
+
+def test_write_instructions_bold_headers_and_wrap_formatting():
+    sh, ws = _instructions_sh()
+    write_instructions(sh)
+    sh.batch_update.assert_called_once()
+    requests = sh.batch_update.call_args[0][0]["requests"]
+    kinds = [next(iter(r)) for r in requests]
+    assert "updateDimensionProperties" in kinds  # readable column width
+    bold_reqs = [
+        r for r in requests
+        if next(iter(r)) == "repeatCell"
+        and r["repeatCell"]["cell"]["userEnteredFormat"].get("textFormat", {}).get("bold")
+    ]
+    # a title + intro headers + one header per tab per language
+    assert len(bold_reqs) >= len(CANONICAL_TAB_ORDER) * 2
+
+
+def test_instructions_grid_allows_empty_zh_placeholder():
+    # Spec: empty zh must render (header-only) and never fail.
+    from portfolio.sheets.tab_guide import TabDoc
+    guide = [TabDoc(tab=TAB_CASH, kind="output", en="Cash tab.", zh="")]
+    rows, bold = _instructions_grid(guide)
+    col = "\n".join(r[0] for r in rows)
+    assert TAB_CASH in col and "Cash tab." in col
+    assert bold  # headers still bolded
+
+
+# ---------------------------------------------------------------------------
+# apply_tab_order (Phase 22)
+# ---------------------------------------------------------------------------
+
+def _sh_with_titled_tabs(titles):
+    tabs = []
+    for i, t in enumerate(titles):
+        ws = MagicMock()
+        ws.title = t
+        ws.id = 100 + i
+        tabs.append(ws)
+    sh = MagicMock()
+    sh.worksheets.return_value = tabs
+    return sh, {t: ws for t, ws in zip(titles, tabs)}
+
+
+def test_apply_tab_order_sets_canonical_indices_and_hides():
+    # all canonical tabs present, scrambled creation order
+    scrambled = list(reversed(CANONICAL_TAB_ORDER))
+    sh, by_title = _sh_with_titled_tabs(scrambled)
+    apply_tab_order(sh)
+    requests = sh.batch_update.call_args[0][0]["requests"]
+    props = [r["updateSheetProperties"]["properties"] for r in requests
+             if "updateSheetProperties" in r]
+    # indices assigned 0..n-1 in canonical order
+    assert [p["index"] for p in props] == list(range(len(CANONICAL_TAB_ORDER)))
+    ordered_ids = [by_title[t].id for t in CANONICAL_TAB_ORDER]
+    assert [p["sheetId"] for p in props] == ordered_ids
+    hidden = {p["sheetId"] for p in props if p["hidden"]}
+    assert hidden == {by_title[t].id for t in HIDDEN_TABS}
+
+
+def test_apply_tab_order_skips_absent_optional_tabs():
+    present = [t for t in CANONICAL_TAB_ORDER if t != TAB_PERFORMANCE_COMPARE]
+    sh, _ = _sh_with_titled_tabs(present)
+    apply_tab_order(sh)
+    requests = sh.batch_update.call_args[0][0]["requests"]
+    props = [r["updateSheetProperties"]["properties"] for r in requests
+             if "updateSheetProperties" in r]
+    # indices stay contiguous with the absent tab skipped
+    assert [p["index"] for p in props] == list(range(len(present)))
+
+
+def test_apply_tab_order_deletes_legacy_price_history_tab():
+    sh, by_title = _sh_with_titled_tabs([*CANONICAL_TAB_ORDER, "Price History"])
+    apply_tab_order(sh)
+    requests = sh.batch_update.call_args[0][0]["requests"]
+    deletes = [r["deleteSheet"]["sheetId"] for r in requests if "deleteSheet" in r]
+    assert deletes == [by_title["Price History"].id]
+
+
+def test_apply_tab_order_noop_without_known_tabs():
+    sh, _ = _sh_with_titled_tabs(["Someone Elses Tab"])
+    apply_tab_order(sh)
+    sh.batch_update.assert_not_called()

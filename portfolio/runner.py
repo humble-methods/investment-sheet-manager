@@ -50,13 +50,14 @@ from portfolio.sheets.writer import (
     load_existing_source_files,
     load_existing_transaction_keys,
     load_recorded_symbols,
+    apply_tab_order,
     load_watchlist_symbols,
     write_cash,
     write_holdings,
+    write_instructions,
     write_performance,
     write_performance_by_year,
     write_performance_compare,
-    write_price_history,
     write_run_log,
     write_stock_metrics,
     write_transactions,
@@ -317,9 +318,8 @@ def run_update(credentials=None) -> None:
     if blank_hist:
         notes.append(f"No price history: {', '.join(blank_hist)}")
 
-    # --- 18. Write Stock Metrics + Price History ---
-    write_stock_metrics(sh, fundamentals, date.today())
-    write_price_history(sh, histories)
+    # --- 18. Write Stock Metrics (fundamentals + anniversary prices, merged) ---
+    write_stock_metrics(sh, fundamentals, histories, date.today())
 
     # --- 18b. Performance (lifetime XIRR + per-year Modified Dietz, total & price) ---
     today = date.today()
@@ -382,7 +382,13 @@ def run_update(credentials=None) -> None:
     )
     write_run_log(sh, entry)
 
-    # --- 22. Summary ---
+    # --- 22. Instructions + presentation pass (order, hide, drop legacy tabs) ---
+    # Instructions is clear-and-rewrite every run (tracks the code, no user state);
+    # apply_tab_order is the FINAL Sheets step so every tab written above exists.
+    write_instructions(sh)
+    apply_tab_order(sh)
+
+    # --- 23. Summary ---
     print("\n=== Run complete ===")
     print(f"  Files processed : {len(downloaded)}")
     print(f"  INIT_BUY rows   : {init_rows_added}")
