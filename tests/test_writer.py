@@ -15,6 +15,7 @@ from portfolio.sheets.writer import (
     _tx_canonical_key,
     _row_canonical_key,
     _read_tab_rows,
+    load_all_transactions,
     load_existing_transaction_keys,
     load_existing_source_files,
     load_recorded_symbols,
@@ -40,6 +41,7 @@ from portfolio.sheets.writer import (
     TAB_PERFORMANCE_BY_YEAR,
     TAB_PERFORMANCE_COMPARE,
     TRANSACTIONS_HEADERS,
+    TRANSACTIONS_KEYS,
     HOLDINGS_HEADERS,
     CASH_HEADERS,
     STOCK_METRICS_HEADERS,
@@ -517,6 +519,92 @@ def test_write_transactions_no_duplicates_from_same_batch():
     # Neither key is in existing_keys so both should be written
     added = write_transactions(sh, [tx1, tx2], existing_keys=set())
     assert added == 2
+
+
+# ---------------------------------------------------------------------------
+# load_all_transactions (Phase 21 — reload the sheet as the replay source)
+# ---------------------------------------------------------------------------
+
+def _round_trip(txns):
+    """write_transactions → capture appended rows → present them back as a
+    Sheets tab (ALL cells stringified, as get_all_values returns) → reload.
+
+    Exercises the real write path and the real read path, so any type/sign drift
+    on read-back surfaces as an inequality.
+    """
+    sh_w, ws_w = _mock_sh_with_tab(TAB_TRANSACTIONS)
+    write_transactions(sh_w, txns, existing_keys=set())
+    written = ws_w.append_rows.call_args[0][0]
+    sheet_rows = [[str(cell) for cell in row] for row in written]
+    ws = _tab_mock(TAB_TRANSACTIONS, [TRANSACTIONS_HEADERS, *sheet_rows])
+    return load_all_transactions(_sh_with_tabs(ws))
+
+
+def test_load_all_transactions_missing_tab():
+    sh = MagicMock()
+    sh.worksheets.return_value = []
+    assert load_all_transactions(sh) == []
+
+
+def test_load_all_transactions_round_trip_all_types():
+    """Every tx_type round-trips write→read to an EQUAL Transaction (by position):
+    dates, None fields, and amount signs all preserved."""
+    txns = [
+        _make_tx(),  # BUY, all fields populated
+        _make_tx(tx_type="INIT_BUY", symbol="AXP", quantity=5.0, price=164.35,
+                 amount=-821.75, source_file="INIT:Unrealized_022026.csv"),
+        _make_tx(tx_type="DIVIDEND", symbol="MCO", quantity=None, price=None,
+                 amount=41.20),                       # symbol, no qty/price
+        _make_tx(tx_type="SPLIT", symbol="VGT", quantity=70.0, price=None,
+                 amount=0.0),                         # $0 share-change leg
+        _make_tx(tx_type="CASH_IN", symbol=None, quantity=None, price=None,
+                 amount=-19.0),                       # sweep deposit (parens sign)
+        _make_tx(tx_type="CASH_TRANSFER_IN", symbol=None, quantity=None, price=None,
+                 amount=30000.0),                     # wire, positive sign
+        _make_tx(tx_type="CONTRIBUTION_INFO", symbol=None, quantity=None, price=None,
+                 amount=8000.0),
+    ]
+    reloaded = _round_trip(txns)
+    assert reloaded == txns
+
+
+def test_load_all_transactions_position_based_on_relabeled_header():
+    """Reload is by column POSITION (Non-Obvious #22): an old snake_case header
+    rehydrates identically to the current Title Case header."""
+    tx = _make_tx()
+    data_row = [
+        "2026-01-15", "2026-01-17", "Settled", "11A-00003", "CMA-Edge",
+        "BUY", "Apple", "AAPL", "10.0", "150.0", "-1500.0", "activity.csv",
+    ]
+    old_snake_case_header = TRANSACTIONS_KEYS  # snake_case labels in row 1
+    for header in (old_snake_case_header, TRANSACTIONS_HEADERS):
+        ws = _tab_mock(TAB_TRANSACTIONS, [header, data_row])
+        reloaded = load_all_transactions(_sh_with_tabs(ws))
+        assert reloaded == [tx]
+
+
+def test_load_all_transactions_blank_numeric_cells_become_none():
+    ws = _tab_mock(TAB_TRANSACTIONS, [
+        TRANSACTIONS_HEADERS,
+        ["2026-01-15", "2026-01-17", "Settled", "11A-00003", "CMA-Edge",
+         "DIVIDEND", "Moody's", "MCO", "", "", "41.20", "act.csv"],
+    ])
+    tx = load_all_transactions(_sh_with_tabs(ws))[0]
+    assert tx.quantity is None
+    assert tx.price is None
+    assert tx.symbol == "MCO"
+    assert tx.amount == 41.20
+
+
+def test_load_all_transactions_empty_symbol_becomes_none():
+    ws = _tab_mock(TAB_TRANSACTIONS, [
+        TRANSACTIONS_HEADERS,
+        ["2026-01-15", "2026-01-17", "Settled", "11A-00003", "CMA-Edge",
+         "CASH_IN", "Deposit", "", "", "", "-19.0", "act.csv"],
+    ])
+    tx = load_all_transactions(_sh_with_tabs(ws))[0]
+    assert tx.symbol is None
+    assert tx.amount == -19.0
 
 
 # ---------------------------------------------------------------------------

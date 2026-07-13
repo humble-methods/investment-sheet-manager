@@ -291,7 +291,7 @@ Merrill ticker to a working yfinance ticker, use `SYMBOL_OVERRIDES`.
 └── cache/                       # ID: <DRIVE_CACHE_FOLDER_ID>
     ├── yfinance_cache.json       # yfinance fundamentals cache (24hr TTL)
     ├── price_history_cache.json  # 5-yr weekly closing-price cache (24hr TTL)
-    └── account_state.json        # per-account init dates + bootstrap source files (permanent)
+    └── account_state.json        # per-account init dates + bootstrap source files + frozen init-date cash (permanent)
 ```
 
 ---
@@ -411,7 +411,7 @@ Dropdowns + a frozen header/label are applied via the raw Sheets API (`sh.batch_
 - This preserves FIFO ordering: when a sell happens, the correct original lot is depleted
 - **Per-account init date:** each account is bootstrapped from its FIRST Unrealized
   intake; that file's **COB Date becomes the account's permanent init/cutoff date**.
-  Stored in Drive `cache/account_state.json` (`{account: {init_date, bootstrap_source_file}}`),
+  Stored in Drive `cache/account_state.json` (`{account: {init_date, bootstrap_source_file, bootstrap_cash}}`),
   set once, never overwritten. The account roster is dynamic — new accounts onboard over time.
 - **Cash bootstrap needs the Holdings CSV, not Unrealized.** The cash sweep (990156937)
   and Roth IIAXX are absent from Unrealized. Onboarding a new account therefore requires
@@ -556,6 +556,29 @@ Dropdowns + a frozen header/label are applied via the raw Sheets API (`sh.batch_
 29. **Two OPPOSITE Amount-sign conventions coexist in `reconstruct_cash`**: the safe cash model replays only `symbol is None` rows, but their `Amount` is signed two incompatible ways. Sweep `Deposit`/`Withdrawal` (and `IIAXX` frac buy/sell) use Merrill's **parens-for-inflow** ledger convention — a Deposit ships `(19.00)` → parsed `-19` → credited via `delta = -amount`. But **`Bank Interest` (INTEREST) and `Funds Received` wires (CASH_TRANSFER_IN) ship the credit POSITIVE** (`"2.00"`, `"30,000.00"` — no parens), the investor's perspective. A uniform `delta = -amount` therefore books those inflows **backwards** — a real `$30,000` wire landed as **−$30,000**, producing impossible negative cash (observed: accounts `73S-17D17`, `79Z-10248` each ~`$60k` too low = missing `+30k` credit **plus** an erroneous `−30k` debit). Fix: `_CREDIT_CONVENTION_TYPES = {"INTEREST", "CASH_TRANSFER_IN"}` add `+amount`; everything else keeps `-amount`. `DIVIDEND`/`ADR_FEE`/`TAX_WITHHOLDING` are unaffected (they carry a symbol → skipped). Guards: `test_bank_interest_credits_cash`, `test_funds_received_wire_credits_cash`, `test_funds_received_not_subtracted_like_sweep_deposit`.
 
 30. **Set-up-once tabs must self-heal a pre-existing EMPTY state, not just create-on-absent**: the two human-input tabs (`Watchlist`, `Performance Compare`) were written only when *created*, so a tab that already exists but is **blank** — from an older code version, a partial run, or a hand-made empty tab — never received its scaffold and looked broken (`Watchlist` had **no `Symbol` header**; `Performance Compare` showed **dropdowns but no labels/formulas**). `_ensure_tab` writes headers only on creation, so it does NOT fix a pre-existing empty tab. Fix pattern (applied to both): detect the fully-blank / grid-missing tab and lay down just the header/deterministic scaffold, **never touching existing user rows or dropdown picks**. `load_watchlist_symbols` writes `WATCHLIST_HEADERS` when the tab has no non-empty cell; `write_performance_compare` rewrites the label+formula grid when present (see #23). Guards: `test_load_watchlist_symbols_heals_headerless_empty_tab`, `test_write_performance_compare_heals_grid_preserving_picks_when_present`.
+
+31. **Ongoing runs REPLAY FROM THE SHEET, not from the run's files (Phase 21)**: after
+    `write_transactions` dedupes this run's rows into the Transactions tab, the runner
+    **reassigns** `all_transactions = load_all_transactions(sh)` and computes
+    holdings/cash/performance from that **full reloaded set** — so bootstrap `INIT_BUY`
+    lots (and all prior activity) still count on an **activity-only run** instead of
+    vanishing (the old design forced re-feeding Unrealized + every activity file since
+    `init_date`). Two load-bearing consequences: (a) `load_all_transactions` rehydrates
+    by **column POSITION** via `TRANSACTIONS_KEYS` (Non-Obvious #22) — never by header —
+    round-tripping ISO dates→`date`, fixed-decimal→`float`, blank→`None`, and every
+    `tx_type`/amount sign (INIT_BUY, SPLIT, CASH_TRANSFER_IN, CONTRIBUTION_INFO); any
+    type/sign drift on read-back silently corrupts every downstream tab. (b) Cash
+    bootstrap is **frozen once** in `account_state[acct]["bootstrap_cash"]` (via
+    `freeze_bootstrap_cash`, seeded ONLY from the Holdings whose COB == the account's
+    `init_date`, never overwritten — mirrors the `init_date` set-once rule).
+    `reconstruct_cash(transactions, account_state)` **no longer takes a `bootstrap_cash`
+    arg** and starts from that frozen balance; a fed Holdings is **snapshot-only**
+    (reconcile target), decoupled so a period-end Holdings can't double-add the period's
+    flow (Non-Obvious #29 hazard). An account with equity lots but no frozen cash is
+    **omitted from cash reconciliation** (deferred + flagged, never guessed from a 0
+    start). Guards: `test_load_all_transactions_round_trip_all_types`,
+    `test_reconstruct_starts_from_frozen_bootstrap_cash`,
+    `test_freeze_never_overwrites_existing_bootstrap_cash`.
 
 ---
 
