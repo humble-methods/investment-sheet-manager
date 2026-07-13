@@ -1282,11 +1282,12 @@ no consumer relied on the pre-write ordering.
 
 ---
 
-## Phase 22 — In-Sheet Instructions + Tab Presentation (ordering, merge, hide) (PLANNED)
+## Phase 22 — In-Sheet Instructions + Tab Presentation (ordering, merge, hide) (BUILT)
 **Goal:** Make the sheet self-explanatory and tidy for non-technical family users: a bilingual
 **Instructions** tab (driven by a **codebase source of truth** so it can't silently drift from the code),
 a **fixed, sensible tab order**, the **Stock Metrics + Price History** tabs merged into one, and the
-backing/debug tabs (**Performance By Year**, **Run Log**) **hidden**. **Status: not yet built.**
+backing/debug tabs (**Performance By Year**, **Run Log**) **hidden**. **Status: built** (ZH strings
+machine-drafted in Traditional Chinese for user review, per session decision — not empty placeholders).
 
 ### Decisions (locked with user)
 - **Canonical tab order, re-applied every run** (tabs currently land in creation order):
@@ -1389,6 +1390,121 @@ is clear-and-rewrite, so lower risk than the Transactions tab).
 
 ---
 
+## Phase 23 — Split-Adjusted Year-Boundary Valuations (BUILT)
+**Goal:** Fix Performance By Year values for symbols that split: `positions_as_of(d)` returns
+the ACTUAL share count at `d` (pre-split), but the yfinance weekly closes it is multiplied by
+are **retroactively split-adjusted** through today — so every year boundary BEFORE a split is
+understated by the split ratio. Live case: VGT 8:1 (Apr 2026) → 2025 End Value ≈ $840 vs the
+real ~$6,700 buy → 2025 total return ≈ −87% instead of ~flat, and 2026 Begin Value equally
+wrong → 2026 return wildly overstated. KLAC 10:1 is safe only because it was first bought in
+2026. Lifetime XIRR is NOT affected (actual dollar flows + post-split terminal shares).
+
+### Approach
+- `build_lots` already computes each split's ratio when it scales lots in place (#27). Extend it
+  to optionally **record applied split events** `(account, symbol, first_leg_date, ratio)`.
+- New helper (engine/holdings.py) `present_basis_factor(splits, account, symbol, as_of)` =
+  product of ratios for that key's splits with `first_leg_date > as_of` — i.e. convert an
+  as-of share count into TODAY's (price-adjusted) share basis.
+- Runner: multiply each `positions_as_of` share count by its factor when building
+  `shares_by_yearend`, so boundary values pair adjusted shares × adjusted closes.
+- Dollar flows (BUY/SELL amounts) in Modified Dietz stay ACTUAL — only share-count × close
+  valuations need the adjustment.
+
+### Deliverables
+- `portfolio/engine/fifo.py` (`SplitEvent`, recorded by `build_lots` when it scales),
+  `portfolio/engine/holdings.py` (`collect_split_events`, `present_basis_factor`),
+  `portfolio/runner.py` (factor applied building `shares_by_yearend`)
+- `tests/test_holdings.py` / `tests/test_fifo.py`: VGT-style case — buy pre-split year,
+  8:1 split next year → pre-split boundary count × factor == post-split basis; boundary AFTER
+  the split gets factor 1.0; no-split symbols/accounts unchanged; same-symbol splits merge at
+  the first leg (netting design, #27); pre-cutoff split legs record no event (already baked
+  into bootstrap lots).
+
+### Validation
+```bash
+python3 -m pytest tests/test_holdings.py tests/test_performance.py tests/test_fifo.py -q
+```
+
+### Risk
+Ratio derivation depends on replay order (#27 `_TYPE_ORDER`); factor must apply per
+(account, symbol) then aggregate. Do NOT touch `compute_holdings` (current holdings are
+post-split already). Watch the year OF the split: begin boundary adjusted, end boundary not.
+
+---
+
+## Phase 24 — Closed Positions on the Performance Tab (PLANNED)
+**Goal:** Symbols fully liquidated (INTU, TRV, MCO, WM, COF, HIG, RTX, TM … after the May–June
+2026 rebalance) currently VANISH from Performance — the runner only feeds symbols with open
+positions. Keep them with their **final realized lifetime XIRR** so the record of how each bet
+ended survives. (User decision 2026-07-03: keep closed positions.)
+
+### Approach
+- Runner: performance symbol universe = symbols with any BUY/INIT_BUY/SELL history (from
+  `txns_by_symbol`), not just open positions; closed symbols get `current_value = 0`,
+  `cost_basis = 0`.
+- XIRR math already handles it: flows end with the final sale proceeds; skip the terminal-value
+  flow when shares = 0. First Held stays the first lot date.
+- **Schema:** append `Status` (`Open`/`Closed`) as a NEW column H, shifting `As Of Date` to I.
+  Safe for Performance Compare: its `VLOOKUP`s read `$A:$H` cols 2–7 only — verify, don't
+  reorder cols A–G (that WOULD silently break every Compare card).
+- **PORTFOLIO row**: include closed symbols' flows in the pooled XIRR (today they're silently
+  omitted — the invested-sleeve return is currently biased toward survivors).
+- Per-year rows for closed symbols come along free (flows + zero end value); Compare dropdowns
+  then list closed symbols too (sourced from `Performance!$A$2:$A`) — desired.
+
+### Deliverables
+- `portfolio/runner.py` (symbol universe), `portfolio/metrics/performance.py` (zero-terminal
+  handling, Status), `portfolio/sheets/writer.py` (`PERFORMANCE_HEADERS` + Status col)
+- Tests: closed symbol emits row with realized XIRR + `Status=Closed`; zero terminal flow not
+  emitted; PORTFOLIO includes closed flows; Compare formula range still covers cols 2–7.
+
+### Validation
+```bash
+python3 -m pytest tests/test_performance.py tests/test_writer.py -q
+```
+
+### Risk
+Survivor-bias fix CHANGES the PORTFOLIO number — call it out in the Run Log notes the first
+run after deploy. Rebought-then-closed symbols (MU: 90 sold, 10 rebought → open) must key off
+FINAL share count, not "ever sold".
+
+---
+
+## Phase 25 — Ledger Integrity + Run Transparency (PLANNED)
+**Goal:** Two small self-audit items. (a) Every dividend row ships `HOLDING N` — the broker's
+share base at the record date. Cross-validating N against the replayed position catches missed
+corporate actions (the #26 failure class) for free, every run. (b) Files overlapping an
+account's init_date silently (and correctly) drop pre-cutoff rows — e.g. all of Jan 1–30 in
+`SettledActivity_012026_032026.csv` — with no trace in the Run Log; count them so "why is my
+January data missing" answers itself.
+
+### Approach
+- (a) New validator (engine or metrics): replay running qty per (account, symbol) over
+  BUY/INIT_BUY/SELL/SPLIT in trade-date order; for each DIVIDEND/`Foreign Dividend` row with a
+  parseable `HOLDING N` (reuse `parse_holding_base`), compare N to qty at that trade_date.
+  **Warn-only** (log + Run Log note) — record-date vs trade-date timing around a sale makes
+  small mismatches benign; never block the run. Tolerance: exact match OR qty at any point
+  within the prior 5 trading days.
+- (b) `filter_and_partition` (or intake loop) counts rows excluded by the
+  `trade_date <= init_date` cutoff per account; Run Log notes gain
+  `N pre-cutoff rows skipped (acct …)`.
+
+### Deliverables
+- Validator module + runner wiring + Run Log note strings
+- Tests: dividend HOLDING mismatch warns (and match is silent); sale-adjacent timing tolerated;
+  pre-cutoff counts appear in notes; zero-skip runs stay silent.
+
+### Validation
+```bash
+python3 -m pytest tests/ -q
+```
+
+### Risk
+False-positive warnings train the user to ignore the Run Log — keep the timing tolerance and
+only warn on structural mismatches (e.g. off by an integer ratio ⇒ likely missed split).
+
+---
+
 ## Phase Sequence & Dependencies
 
 ```
@@ -1418,7 +1534,10 @@ Phase 18 (Ticker renames, TICKER_RENAMES)          ← fixes rename oversell in 
 Phase 19 (Stock splits/dividends, in-place lots)   ← extends Phase 2 parser + Phase 3 FIFO [built]
 Phase 20 (Cash transfers + cash-model validation)  ← extends Phase 2 parser + Phase 3 cash [built; snapshot reconcile deferred]
 Phase 21 (Stateful ongoing: replay from the sheet)  ← reworks Phase 5 read-back + Phase 6 account_state [built]
-Phase 22 (Instructions + tab order/merge/hide)      ← usability/presentation layer on Phase 5 tabs [planned]
+Phase 22 (Instructions + tab order/merge/hide)      ← usability/presentation layer on Phase 5 tabs [built]
+Phase 23 (Split-adjusted year boundaries)           ← fixes Phase 13 valuations vs Phase 19 splits [built]
+Phase 24 (Closed positions on Performance)          ← extends Phase 13; watch Compare col indices [planned]
+Phase 25 (Ledger integrity + run transparency)      ← dividend HOLDING check + pre-cutoff counts [planned]
 Phase 8 (Hardening) is orthogonal — do it before or after 9–11.
 ```
 

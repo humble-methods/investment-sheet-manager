@@ -119,3 +119,90 @@ def test_verify_tolerance_absorbs_fractional_rounding():
     positions = [Position("11A-00003", "CMA-Edge", "COF", 81.0000004)]
     lines = verify_against_snapshot(positions, {("11A-00003", "COF"): 81.0})
     assert lines == ["OK 11A-00003 COF: 81"]
+
+
+# ---------------------------------------------------------------------------
+# Split-adjusted year-boundary share counts (Phase 23)
+# ---------------------------------------------------------------------------
+# yfinance closes are retroactively split-adjusted, so an as-of share count
+# valued against them must be converted to today's basis or pre-split year
+# boundaries understate values by the split ratio (VGT 8:1 was the live case).
+
+from portfolio.engine.holdings import collect_split_events, present_basis_factor
+
+
+def _split_tx(symbol, quantity, d, *, account="11A-00003", description=""):
+    tx = make_tx("SPLIT", symbol, quantity, d, account=account)
+    return Transaction(**{**tx.__dict__, "description": description})
+
+
+def _vgt_history():
+    # Bootstrap lot 2025-07-07, VGT 8:1 split legs April 2026 (net +70 on 10 sh).
+    return [
+        make_tx("INIT_BUY", "VGT", 10, date(2025, 7, 7)),
+        _split_tx("VGT", 70, date(2026, 4, 21), description="HOLDING 10.0000"),
+        _split_tx("VGT", -70, date(2026, 4, 22)),
+        _split_tx("VGT", 70, date(2026, 4, 22)),
+    ]
+
+
+def test_collect_split_events_from_full_history():
+    events = collect_split_events(_vgt_history(), STATE)
+    assert len(events) == 1
+    e = events[0]
+    assert (e.account_number, e.symbol) == ("11A-00003", "VGT")
+    assert e.date == date(2026, 4, 21)  # first leg
+    assert abs(e.ratio - 8.0) < 1e-9
+
+
+def test_present_basis_factor_pre_split_boundary():
+    # At 12/31/2025 the split hasn't happened: positions_as_of sees 10 raw
+    # shares; the factor converts them to 80 in today's adjusted basis.
+    txns = _vgt_history()
+    events = collect_split_events(txns, STATE)
+    boundary = date(2025, 12, 31)
+    positions = positions_as_of(txns, STATE, boundary)
+    assert len(positions) == 1 and positions[0].quantity == 10
+    f = present_basis_factor(events, "11A-00003", "VGT", boundary)
+    assert positions[0].quantity * f == 80.0
+
+
+def test_present_basis_factor_post_split_boundary_is_one():
+    events = collect_split_events(_vgt_history(), STATE)
+    assert present_basis_factor(events, "11A-00003", "VGT", date(2026, 12, 31)) == 1.0
+
+
+def test_present_basis_factor_no_split_symbol_is_one():
+    events = collect_split_events(_vgt_history(), STATE)
+    assert present_basis_factor(events, "11A-00003", "NVDA", date(2025, 12, 31)) == 1.0
+    # other account, same symbol: also untouched
+    assert present_basis_factor(events, "11A-00001", "VGT", date(2025, 12, 31)) == 1.0
+
+
+def test_same_symbol_splits_merge_into_one_event_at_first_leg():
+    # #27's net-delta design nets ALL of a key's SPLIT legs and applies once at
+    # the first leg — so x2 then x3 in the same year surfaces as a single x6
+    # event. Year-end factors stay correct so long as same-symbol splits don't
+    # straddle a year boundary (accepted coarseness of the netting design).
+    txns = [
+        make_tx("INIT_BUY", "Z", 10, date(2024, 6, 1)),
+        _split_tx("Z", 10, date(2026, 5, 1)),   # 10 -> 20, x2
+        _split_tx("Z", 40, date(2026, 8, 1)),   # 20 -> 60, x3
+    ]
+    events = collect_split_events(txns, STATE)
+    assert len(events) == 1
+    assert events[0].date == date(2026, 5, 1)
+    assert abs(events[0].ratio - 6.0) < 1e-9
+    assert present_basis_factor(events, "11A-00003", "Z", date(2025, 12, 31)) == 6.0
+    assert present_basis_factor(events, "11A-00003", "Z", date(2026, 12, 31)) == 1.0
+
+
+def test_pre_cutoff_split_rows_record_no_event():
+    # A split BEFORE the account's init_date is already baked into the
+    # bootstrap lot counts (Unrealized snapshot): filter_and_partition drops
+    # its legs, so no event is recorded and no double-scaling can occur.
+    txns = [
+        make_tx("INIT_BUY", "Y", 80, date(2025, 7, 7)),  # already post-split
+        _split_tx("Y", 70, date(2026, 1, 15)),           # <= 1/30/2026 cutoff
+    ]
+    assert collect_split_events(txns, STATE) == []

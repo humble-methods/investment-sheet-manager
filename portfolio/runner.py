@@ -26,9 +26,11 @@ from portfolio.drive.archiver import (
 )
 from portfolio.engine.cash import freeze_bootstrap_cash, reconcile_cash, reconstruct_cash
 from portfolio.engine.holdings import (
+    collect_split_events,
     compute_holdings,
     filter_and_partition,
     positions_as_of,
+    present_basis_factor,
     verify_against_snapshot,
 )
 from portfolio.config import EXPECTED_MISSING_SYMBOLS
@@ -50,13 +52,14 @@ from portfolio.sheets.writer import (
     load_existing_source_files,
     load_existing_transaction_keys,
     load_recorded_symbols,
+    apply_tab_order,
     load_watchlist_symbols,
     write_cash,
     write_holdings,
+    write_instructions,
     write_performance,
     write_performance_by_year,
     write_performance_compare,
-    write_price_history,
     write_run_log,
     write_stock_metrics,
     write_transactions,
@@ -317,9 +320,8 @@ def run_update(credentials=None) -> None:
     if blank_hist:
         notes.append(f"No price history: {', '.join(blank_hist)}")
 
-    # --- 18. Write Stock Metrics + Price History ---
-    write_stock_metrics(sh, fundamentals, date.today())
-    write_price_history(sh, histories)
+    # --- 18. Write Stock Metrics (fundamentals + anniversary prices, merged) ---
+    write_stock_metrics(sh, fundamentals, histories, date.today())
 
     # --- 18b. Performance (lifetime XIRR + per-year Modified Dietz, total & price) ---
     today = date.today()
@@ -335,12 +337,20 @@ def run_update(credentials=None) -> None:
         perf_current_value[p.symbol] += p.quantity * (latest_close.get(p.symbol) or 0.0)
         perf_cost_basis[p.symbol] += p.total_cost_basis
     # Year-end share snapshots over the price-history window (+1 year back for opening
-    # values); positions_as_of replays the same filtered set as holdings.
+    # values); positions_as_of replays the same filtered set as holdings. Counts are
+    # converted to TODAY's split-adjusted basis (present_basis_factor) because the
+    # weekly closes they're valued against are retroactively split-adjusted — raw
+    # pre-split counts would understate boundary values by the split ratio (Phase 23).
+    split_events = collect_split_events(all_transactions, account_state)
     shares_by_yearend: dict[int, dict[str, float]] = {}
     for y in range(today.year - 6, today.year):
+        boundary = date(y, 12, 31)
         agg: dict[str, float] = defaultdict(float)
-        for p in positions_as_of(all_transactions, account_state, date(y, 12, 31)):
-            agg[p.symbol] += p.quantity
+        for p in positions_as_of(all_transactions, account_state, boundary):
+            factor = present_basis_factor(
+                split_events, p.account_number, p.symbol, boundary
+            )
+            agg[p.symbol] += p.quantity * factor
         shares_by_yearend[y] = dict(agg)
     perf_summaries, perf_yearly = build_performance(
         sorted(perf_cost_basis), dict(txns_by_symbol), dict(perf_current_value),
@@ -382,7 +392,13 @@ def run_update(credentials=None) -> None:
     )
     write_run_log(sh, entry)
 
-    # --- 22. Summary ---
+    # --- 22. Instructions + presentation pass (order, hide, drop legacy tabs) ---
+    # Instructions is clear-and-rewrite every run (tracks the code, no user state);
+    # apply_tab_order is the FINAL Sheets step so every tab written above exists.
+    write_instructions(sh)
+    apply_tab_order(sh)
+
+    # --- 23. Summary ---
     print("\n=== Run complete ===")
     print(f"  Files processed : {len(downloaded)}")
     print(f"  INIT_BUY rows   : {init_rows_added}")
